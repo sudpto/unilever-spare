@@ -1,0 +1,6 @@
+{
+  "name": "RegisterFlow — FMCG Spare Parts Digitizer",
+  "description": "Convert legacy handwritten spare parts registers into structured digital workbooks validated against your Spare Master Excel catalog.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
