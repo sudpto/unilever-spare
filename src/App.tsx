@@ -15,6 +15,11 @@ import {
   CameraCaptureModal,
   CapturedPageItem,
 } from './components/CameraCaptureModal';
+import {
+  GoogleDriveModal,
+  ImportedDriveRegisterPage,
+} from './components/GoogleDriveModal';
+import {DriveBrowseMode} from './utils/googleDrive';
 
 const STORAGE_KEYS = {
   masterParts: 'registerflow_master_parts_v1',
@@ -79,6 +84,8 @@ export default function App() {
   const [pages, setPages] = useState<RegisterPage[]>([]);
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
+  const [driveModalMode, setDriveModalMode] = useState<DriveBrowseMode | null>(null);
+  const [incomingMasterFile, setIncomingMasterFile] = useState<File | null>(null);
 
   useEffect(() => {
     try {
@@ -100,6 +107,37 @@ export default function App() {
   const handleMasterLoaded = (parts: MasterPart[], fileName: string) => {
     setMasterParts(parts);
     setMasterFileName(fileName);
+  };
+
+  const handleDriveRegisterPagesImported = async (
+    importedItems: ImportedDriveRegisterPage[],
+    autoExtract: boolean,
+  ) => {
+    if (importedItems.length === 0) return;
+
+    const newPages: RegisterPage[] = importedItems.map((item, idx) => ({
+      id: `drive-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      fileName: item.fileName,
+      mimeType: item.mimeType || 'image/jpeg',
+      dataUrl: item.dataUrl,
+      status: 'pending',
+      entries: [],
+    }));
+
+    setPages((prev) => [...prev, ...newPages]);
+    setSelectedPageId(newPages[0].id);
+    setView('workspace');
+
+    if (autoExtract) {
+      for (const page of newPages) {
+        await extractSinglePage(page);
+      }
+    }
+  };
+
+  const handleDriveMasterFileImported = (file: File) => {
+    setIncomingMasterFile(file);
+    setView('master');
   };
 
   const handleClearMaster = () => {
@@ -463,6 +501,7 @@ export default function App() {
           onSelectPage={setSelectedPageId}
           onUploadPages={handleUploadPages}
           onOpenCamera={() => setCameraModalOpen(true)}
+          onOpenDrive={() => setDriveModalMode('register')}
           onDeletePage={handleDeletePage}
           onExtractPage={handleExtractPage}
           onExtractAllPending={handleExtractAllPending}
@@ -479,6 +518,9 @@ export default function App() {
           masterParts={masterParts}
           masterFileName={masterFileName}
           strictMasterMode={strictMasterMode}
+          incomingFile={incomingMasterFile}
+          onIncomingFileHandled={() => setIncomingMasterFile(null)}
+          onOpenDrive={() => setDriveModalMode('master')}
           onStrictMasterModeChange={setStrictMasterMode}
           onMasterLoaded={handleMasterLoaded}
           onClearMaster={handleClearMaster}
@@ -501,6 +543,14 @@ export default function App() {
         existingPageCount={pages.length}
         onClose={() => setCameraModalOpen(false)}
         onConfirmPages={handleCapturedPages}
+      />
+
+      <GoogleDriveModal
+        isOpen={driveModalMode !== null}
+        mode={driveModalMode ?? 'register'}
+        onClose={() => setDriveModalMode(null)}
+        onImportRegisterPages={handleDriveRegisterPagesImported}
+        onImportMasterFile={handleDriveMasterFileImported}
       />
     </div>
   );

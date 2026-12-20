@@ -1,7 +1,8 @@
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Download,
   FileSpreadsheet,
+  FolderOpen,
   Search,
   Trash2,
   Upload,
@@ -19,6 +20,9 @@ interface MasterCatalogViewProps {
   masterParts: MasterPart[];
   masterFileName: string;
   strictMasterMode: boolean;
+  incomingFile?: File | null;
+  onIncomingFileHandled?: () => void;
+  onOpenDrive: () => void;
   onStrictMasterModeChange: (strict: boolean) => void;
   onMasterLoaded: (parts: MasterPart[], fileName: string) => void;
   onClearMaster: () => void;
@@ -29,6 +33,9 @@ export function MasterCatalogView({
   masterParts,
   masterFileName,
   strictMasterMode,
+  incomingFile,
+  onIncomingFileHandled,
+  onOpenDrive,
   onStrictMasterModeChange,
   onMasterLoaded,
   onClearMaster,
@@ -51,7 +58,7 @@ export function MasterCatalogView({
 
   const activeSheet = pendingWorkbook?.sheets[selectedSheetIndex] ?? null;
 
-  const handleFileSelected = async (file: File) => {
+  const handleFileSelected = useCallback(async (file: File) => {
     setUploadError(null);
     try {
       const parsed = await parseWorkbookFile(file);
@@ -68,7 +75,14 @@ export function MasterCatalogView({
         err instanceof Error ? err.message : 'Unable to read this spreadsheet file.',
       );
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!incomingFile) return;
+    void handleFileSelected(incomingFile).finally(() => {
+      onIncomingFileHandled?.();
+    });
+  }, [incomingFile, handleFileSelected, onIncomingFileHandled]);
 
   const handleSheetChange = (idx: number) => {
     setSelectedSheetIndex(idx);
@@ -118,7 +132,7 @@ export function MasterCatalogView({
             matches handwritten lines strictly to approved part codes and descriptions.
           </p>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={downloadSampleMasterTemplate}
@@ -126,6 +140,14 @@ export function MasterCatalogView({
           >
             <Download className="h-3.5 w-3.5" />
             Download Template
+          </button>
+          <button
+            type="button"
+            onClick={onOpenDrive}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            Google Drive
           </button>
           <button
             type="button"
@@ -309,14 +331,24 @@ export function MasterCatalogView({
             Supports .xlsx, .xls, and .csv workbooks. You will be able to pick the worksheet and
             map your Part Code, Description, UOM, Machine, and Bin columns.
           </p>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="mt-5 inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 transition-colors"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            Choose Excel File
-          </button>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 transition-colors"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Choose Excel File
+            </button>
+            <button
+              type="button"
+              onClick={onOpenDrive}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              Browse Google Drive
+            </button>
+          </div>
         </div>
       )}
 
