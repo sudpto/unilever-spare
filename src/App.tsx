@@ -3,6 +3,7 @@ import {
   AppView,
   MasterPart,
   MatchConfidence,
+  PageMetadata,
   RegisterEntry,
   RegisterPage,
   TransactionType,
@@ -20,6 +21,7 @@ import {
   ImportedDriveRegisterPage,
 } from './components/GoogleDriveModal';
 import {DriveBrowseMode} from './utils/googleDrive';
+import {PdfSplitProgress, renderPdfToPageImages} from './utils/pdf';
 
 const STORAGE_KEYS = {
   masterParts: 'registerflow_master_parts_v1',
@@ -34,6 +36,120 @@ function readFileAsDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(new Error(`Failed to read file ${file.name}`));
     reader.readAsDataURL(file);
   });
+}
+
+const MAX_EXTRACT_IMAGE_DIM = 2000;
+const MAX_EXTRACT_PDF_BASE64_BYTES = 18 * 1024 * 1024;
+const MAX_MASTER_PARTS_SENT = 2500;
+
+function preparePayloadForExtraction(
+  dataUrl: string,
+  mimeType: string,
+): Promise<{imageBase64: string; mimeType: string}> {
+  const originalBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+
+  if (mimeType === 'application/pdf') {
+    if (originalBase64.length > MAX_EXTRACT_PDF_BASE64_BYTES) {
+      return Promise.reject(
+        new Error(
+          'This PDF is too large to send in one request. Split it into smaller pages or upload images of individual pages.',
+        ),
+      );
+    }
+    return Promise.resolve({imageBase64: originalBase64, mimeType});
+  }
+
+  if (!mimeType.startsWith('image/') || mimeType === 'image/gif') {
+    return Promise.resolve({imageBase64: originalBase64, mimeType});
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const largestSide = Math.max(img.width, img.height);
+        const scale = largestSide > MAX_EXTRACT_IMAGE_DIM ? MAX_EXTRACT_IMAGE_DIM / largestSide : 1;
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({imageBase64: originalBase64, mimeType});
+          return;
+        }
+
+        // Fill white behind transparent PNG/WebP scans before JPEG conversion
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        const compressedUrl = canvas.toDataURL('image/jpeg', 0.85);
+        const compressedBase64 = compressedUrl.includes(',')
+          ? compressedUrl.split(',')[1]
+          : compressedUrl;
+
+        // Only use compressed version if it shrinks the payload or downscaled an oversized photo
+        if (scale < 1 || compressedBase64.length < originalBase64.length) {
+          resolve({imageBase64: compressedBase64, mimeType: 'image/jpeg'});
+        } else {
+          resolve({imageBase64: originalBase64, mimeType});
+        }
+      } catch {
+        resolve({imageBase64: originalBase64, mimeType});
+      }
+    };
+    img.onerror = () => resolve({imageBase64: originalBase64, mimeType});
+    img.src = dataUrl;
+  });
+}
+
+async function parseExtractionResponse(response: Response): Promise<Record<string, unknown>> {
+  const rawText = await response.text();
+  let parsed: Record<string, unknown> | null = null;
+
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed !== null) {
+    if (!response.ok) {
+      const serverError = typeof parsed.error === 'string' ? parsed.error : '';
+      throw new Error(serverError || `Server returned HTTP ${response.status}.`);
+    }
+    return parsed;
+  }
+
+  // Non-JSON response (typically an HTML proxy error page such as 413, 502, or 504)
+  if (response.status === 413) {
+    throw new Error(
+      'Upload was too large for the server (HTTP 413). Try cropping the image or splitting a large PDF into individual pages.',
+    );
+  }
+  if (response.status === 502 || response.status === 503 || response.status === 504) {
+    throw new Error(
+      `The server timed out or was temporarily unavailable (HTTP ${response.status}). Please retry this page—large PDFs or very big Spare Master lists take longer to process.`,
+    );
+  }
+  if (response.status === 404) {
+    throw new Error(
+      'Extraction endpoint not found (HTTP 404). Make sure the backend server is running.',
+    );
+  }
+
+  const titleMatch = rawText.match(/<title[^>]*>([^<]+)<\/title>/i);
+  const cleanTitle = titleMatch?.[1]?.replace(/\s+/g, ' ').trim();
+  throw new Error(
+    cleanTitle
+      ? `Server returned an unexpected response (HTTP ${response.status}: ${cleanTitle}).`
+      : `Server returned an unexpected non-JSON response (HTTP ${response.status}).`,
+  );
 }
 
 function normalizeConfidence(val: unknown): MatchConfidence {
@@ -86,6 +202,8 @@ export default function App() {
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
   const [driveModalMode, setDriveModalMode] = useState<DriveBrowseMode | null>(null);
   const [incomingMasterFile, setIncomingMasterFile] = useState<File | null>(null);
+  const [pdfSplitProgress, setPdfSplitProgress] = useState<PdfSplitProgress | null>(null);
+  const [pdfSplitError, setPdfSplitError] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -115,21 +233,60 @@ export default function App() {
   ) => {
     if (importedItems.length === 0) return;
 
-    const newPages: RegisterPage[] = importedItems.map((item, idx) => ({
-      id: `drive-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-      fileName: item.fileName,
-      mimeType: item.mimeType || 'image/jpeg',
-      dataUrl: item.dataUrl,
-      status: 'pending',
-      entries: [],
-    }));
-
-    setPages((prev) => [...prev, ...newPages]);
-    setSelectedPageId(newPages[0].id);
     setView('workspace');
+    setPdfSplitError(null);
+
+    const expandedPages: RegisterPage[] = [];
+    const errors: string[] = [];
+
+    for (let i = 0; i < importedItems.length; i++) {
+      const item = importedItems[i];
+      const mimeType = item.mimeType || 'image/jpeg';
+
+      if (mimeType === 'application/pdf') {
+        try {
+          const rendered = await renderPdfToPageImages(item.dataUrl, item.fileName, {
+            onProgress: (progress) => setPdfSplitProgress(progress),
+          });
+          rendered.forEach((rp, idx) => {
+            expandedPages.push({
+              id: `drive-${Date.now()}-${i}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+              fileName: rp.fileName,
+              mimeType: rp.mimeType,
+              dataUrl: rp.dataUrl,
+              status: 'pending',
+              entries: [],
+            });
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to split PDF.';
+          errors.push(`${item.fileName}: ${msg}`);
+        } finally {
+          setPdfSplitProgress(null);
+        }
+      } else {
+        expandedPages.push({
+          id: `drive-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          fileName: item.fileName,
+          mimeType,
+          dataUrl: item.dataUrl,
+          status: 'pending',
+          entries: [],
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      setPdfSplitError(`Could not extract pages from: ${errors.join(' · ')}`);
+    }
+
+    if (expandedPages.length === 0) return;
+
+    setPages((prev) => [...prev, ...expandedPages]);
+    setSelectedPageId(expandedPages[0].id);
 
     if (autoExtract) {
-      for (const page of newPages) {
+      for (const page of expandedPages) {
         await extractSinglePage(page);
       }
     }
@@ -157,27 +314,56 @@ export default function App() {
     );
     if (files.length === 0) return;
 
-    const loadedPages: RegisterPage[] = await Promise.all(
-      files.map(async (file, index) => {
+    setView('workspace');
+    setPdfSplitError(null);
+
+    const loadedPages: RegisterPage[] = [];
+    const errors: string[] = [];
+
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+        try {
+          const rendered = await renderPdfToPageImages(file, file.name, {
+            onProgress: (progress) => setPdfSplitProgress(progress),
+          });
+          rendered.forEach((rp, rpIdx) => {
+            loadedPages.push({
+              id: `page-${Date.now()}-${index}-${rpIdx}-${Math.random().toString(36).slice(2, 6)}`,
+              fileName: rp.fileName,
+              mimeType: rp.mimeType,
+              dataUrl: rp.dataUrl,
+              status: 'pending',
+              entries: [],
+            });
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to read PDF pages.';
+          errors.push(`${file.name}: ${msg}`);
+        } finally {
+          setPdfSplitProgress(null);
+        }
+      } else {
         const dataUrl = await readFileAsDataUrl(file);
-        return {
+        loadedPages.push({
           id: `page-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
           fileName: file.name,
           mimeType: file.type || 'image/jpeg',
           dataUrl,
           status: 'pending',
           entries: [],
-        };
-      }),
-    );
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      setPdfSplitError(`Could not extract pages from: ${errors.join(' · ')}`);
+    }
+
+    if (loadedPages.length === 0) return;
 
     setPages((prev) => [...prev, ...loadedPages]);
-    if (!selectedPageId && loadedPages[0]) {
-      setSelectedPageId(loadedPages[0].id);
-    } else if (loadedPages[0]) {
-      setSelectedPageId(loadedPages[0].id);
-    }
-    setView('workspace');
+    setSelectedPageId(loadedPages[0].id);
   };
 
   const handleCapturedPages = async (
@@ -218,6 +404,57 @@ export default function App() {
   };
 
   const extractSinglePage = async (page: RegisterPage) => {
+    // Safety net: if an unsplit PDF is ever in the queue, render it into page images
+    // and send them to the backend one by one instead of sending a giant raw PDF.
+    if (page.mimeType === 'application/pdf') {
+      setPages((prev) =>
+        prev.map((p) =>
+          p.id === page.id ? {...p, status: 'extracting', errorMessage: undefined} : p,
+        ),
+      );
+      try {
+        const rendered = await renderPdfToPageImages(page.dataUrl, page.fileName, {
+          onProgress: (progress) => setPdfSplitProgress(progress),
+        });
+        setPdfSplitProgress(null);
+
+        if (rendered.length === 0) {
+          throw new Error('No pages could be rendered from this PDF.');
+        }
+
+        const splitPages: RegisterPage[] = rendered.map((rp, idx) => ({
+          id: `page-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          fileName: rp.fileName,
+          mimeType: rp.mimeType,
+          dataUrl: rp.dataUrl,
+          status: 'pending',
+          entries: [],
+        }));
+
+        setPages((prev) => {
+          const idx = prev.findIndex((p) => p.id === page.id);
+          if (idx === -1) return [...prev, ...splitPages];
+          return [...prev.slice(0, idx), ...splitPages, ...prev.slice(idx + 1)];
+        });
+        setSelectedPageId(splitPages[0].id);
+
+        for (const sp of splitPages) {
+          await extractSinglePage(sp);
+        }
+        return;
+      } catch (error) {
+        setPdfSplitProgress(null);
+        const message =
+          error instanceof Error ? error.message : 'Unable to split PDF into page images.';
+        setPages((prev) =>
+          prev.map((p) =>
+            p.id === page.id ? {...p, status: 'error', errorMessage: message} : p,
+          ),
+        );
+        return;
+      }
+    }
+
     setPages((prev) =>
       prev.map((p) =>
         p.id === page.id ? {...p, status: 'extracting', errorMessage: undefined} : p,
@@ -225,32 +462,40 @@ export default function App() {
     );
 
     try {
-      const base64Part = page.dataUrl.includes(',')
-        ? page.dataUrl.split(',')[1]
-        : page.dataUrl;
+      const prepared = await preparePayloadForExtraction(page.dataUrl, page.mimeType);
+      const compactMaster = masterParts.slice(0, MAX_MASTER_PARTS_SENT).map((m) => {
+        const item: {
+          partCode: string;
+          partName: string;
+          uom?: string;
+          machineLine?: string;
+          binLocation?: string;
+        } = {
+          partCode: m.partCode.trim(),
+          partName: m.partName.trim(),
+        };
+        const uom = m.uom.trim();
+        const machineLine = m.machineLine.trim();
+        const binLocation = m.binLocation.trim();
+        if (uom) item.uom = uom;
+        if (machineLine) item.machineLine = machineLine;
+        if (binLocation) item.binLocation = binLocation;
+        return item;
+      });
 
       const response = await fetch('/api/extract-register', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          imageBase64: base64Part,
-          mimeType: page.mimeType,
+          imageBase64: prepared.imageBase64,
+          mimeType: prepared.mimeType,
           pageLabel: page.fileName,
           strictMasterMode,
-          masterParts: masterParts.map((m) => ({
-            partCode: m.partCode,
-            partName: m.partName,
-            uom: m.uom,
-            machineLine: m.machineLine,
-            binLocation: m.binLocation,
-          })),
+          masterParts: compactMaster,
         }),
       });
 
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload?.error || `Server returned ${response.status}`);
-      }
+      const payload = await parseExtractionResponse(response);
 
       const rawEntries = Array.isArray(payload.entries) ? payload.entries : [];
       const mappedEntries: RegisterEntry[] = rawEntries.map(
@@ -299,7 +544,10 @@ export default function App() {
             ? {
                 ...p,
                 status: allVerified ? 'verified' : 'ready',
-                metadata: payload.pageMetadata,
+                metadata:
+                  payload.pageMetadata && typeof payload.pageMetadata === 'object'
+                    ? (payload.pageMetadata as PageMetadata)
+                    : undefined,
                 entries: mappedEntries,
                 extractedAt: new Date().toISOString(),
               }
@@ -498,6 +746,9 @@ export default function App() {
           masterParts={masterParts}
           masterFileName={masterFileName}
           strictMasterMode={strictMasterMode}
+          pdfSplitProgress={pdfSplitProgress}
+          pdfSplitError={pdfSplitError}
+          onDismissPdfError={() => setPdfSplitError(null)}
           onSelectPage={setSelectedPageId}
           onUploadPages={handleUploadPages}
           onOpenCamera={() => setCameraModalOpen(true)}

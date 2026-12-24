@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import {fileURLToPath} from 'url';
-import {GoogleGenAI, Type} from '@google/genai';
+import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -56,6 +56,9 @@ async function callGeminiWithRetry(
         contents: {parts},
         config: {
           systemInstruction,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.MEDIUM,
+          },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -118,7 +121,30 @@ async function callGeminiWithRetry(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({limit: '35mb'}));
+  app.use(express.json({limit: '25mb'}));
+
+  // Return clean JSON errors for oversized or malformed JSON request bodies
+  app.use(
+    (
+      err: Error & {type?: string; status?: number},
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (err?.type === 'entity.too.large' || err?.status === 413) {
+        res.status(413).json({
+          error:
+            'Upload was too large for the server (HTTP 413). Try cropping the image or splitting a large PDF into individual pages.',
+        });
+        return;
+      }
+      if (err instanceof SyntaxError && 'body' in err) {
+        res.status(400).json({error: 'Malformed JSON request payload.'});
+        return;
+      }
+      next(err);
+    },
+  );
 
   app.get('/api/health', (_req, res) => {
     res.json({status: 'ok'});
@@ -152,19 +178,27 @@ async function startServer() {
         return;
       }
 
-      // Cap master parts sent directly in prompt at 3500 rows to keep token usage fast & reliable
-      const cappedMaster = masterParts.slice(0, 3500);
+      // Cap master parts sent in prompt at 2500 rows to stay fast and avoid proxy timeouts
+      const cappedMaster = masterParts.slice(0, 2500);
       const hasMaster = cappedMaster.length > 0;
+
+      const cleanCell = (value?: string) =>
+        (value || '').replace(/\t|\r|\n/g, ' ').replace(/\s+/g, ' ').trim();
 
       const masterCatalogBlock = hasMaster
         ? cappedMaster
             .map((p) => {
-              const code = (p.partCode || '').replace(/\t|\n/g, ' ').trim();
-              const name = (p.partName || '').replace(/\t|\n/g, ' ').trim();
-              const uom = (p.uom || '').replace(/\t|\n/g, ' ').trim();
-              const bin = (p.binLocation || '').replace(/\t|\n/g, ' ').trim();
-              const line = (p.machineLine || '').replace(/\t|\n/g, ' ').trim();
-              return `${code}\t${name}\t${uom}\t${bin}\t${line}`;
+              const fields = [
+                cleanCell(p.partCode),
+                cleanCell(p.partName),
+                cleanCell(p.uom),
+                cleanCell(p.binLocation),
+                cleanCell(p.machineLine),
+              ];
+              while (fields.length > 2 && !fields[fields.length - 1]) {
+                fields.pop();
+              }
+              return fields.join('\t');
             })
             .join('\n')
         : '';
@@ -204,7 +238,10 @@ async function startServer() {
       ];
 
       const response = await callGeminiWithRetry(promptParts, systemInstruction);
-      const rawText = (response.text ?? '{}').trim();
+      const rawText = (response.text ?? '{}')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '');
       const parsed = JSON.parse(rawText);
 
       res.json({
@@ -220,14 +257,44 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Register extraction failed:', error);
-      const message =
+      const rawMessage =
         error instanceof Error ? error.message : 'Unexpected error during register extraction.';
-      const statusCode = message.includes('403') || message.includes('PERMISSION_DENIED')
+
+      let readableMessage = rawMessage;
+      const jsonStart = rawMessage.indexOf('{');
+      if (jsonStart !== -1) {
+        try {
+          const parsedErr = JSON.parse(rawMessage.slice(jsonStart)) as {
+            error?: {message?: string; status?: string; code?: number};
+          };
+          if (parsedErr?.error?.message) {
+            readableMessage = parsedErr.error.message;
+          }
+        } catch {
+          // Keep raw message if not JSON
+        }
+      }
+
+      const isPermissionOrKeyError =
+        rawMessage.includes('403') ||
+        rawMessage.includes('PERMISSION_DENIED') ||
+        rawMessage.includes('API_KEY_INVALID');
+      const isQuotaError =
+        rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED');
+
+      const statusCode = isPermissionOrKeyError
         ? 403
-        : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+        : isQuotaError
           ? 429
           : 500;
-      res.status(statusCode).json({error: message});
+
+      if (isPermissionOrKeyError) {
+        readableMessage = `${readableMessage} Please check or select a billing-enabled API key in Settings > Secrets.`;
+      } else if (isQuotaError) {
+        readableMessage = `${readableMessage} You can select a billing-enabled API key in Settings > Secrets to increase your quota.`;
+      }
+
+      res.status(statusCode).json({error: readableMessage});
     }
   });
 

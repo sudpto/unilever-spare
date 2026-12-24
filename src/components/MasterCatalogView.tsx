@@ -360,11 +360,11 @@ export function MasterCatalogView({
               <span className="font-semibold text-slate-900">{masterFileName}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">{masterParts.length} active parts</span>
-              {masterParts.length > 3500 && (
+              {masterParts.length > 2500 && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-amber-700">
-                    Top 3,500 sent in prompt + full local verification
+                    Top 2,500 sent in prompt + full local verification
                   </span>
                 </>
               )}

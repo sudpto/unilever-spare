@@ -21,6 +21,7 @@ import {
   TransactionType,
 } from '../types';
 import {MasterPartPicker} from './MasterPartPicker';
+import {PdfSplitProgress} from '../utils/pdf';
 
 interface RegisterWorkspaceProps {
   pages: RegisterPage[];
@@ -28,6 +29,9 @@ interface RegisterWorkspaceProps {
   masterParts: MasterPart[];
   masterFileName: string;
   strictMasterMode: boolean;
+  pdfSplitProgress: PdfSplitProgress | null;
+  pdfSplitError: string | null;
+  onDismissPdfError: () => void;
   onSelectPage: (pageId: string) => void;
   onUploadPages: (files: FileList | File[]) => void;
   onOpenCamera: () => void;
@@ -50,6 +54,9 @@ export function RegisterWorkspace({
   masterParts,
   masterFileName,
   strictMasterMode,
+  pdfSplitProgress,
+  pdfSplitError,
+  onDismissPdfError,
   onSelectPage,
   onUploadPages,
   onOpenCamera,
@@ -319,6 +326,44 @@ export function RegisterWorkspace({
           }
         }}
       >
+        {pdfSplitProgress && (
+          <div className="border-b border-blue-200 bg-blue-50 px-5 py-3">
+            <div className="flex items-center justify-between gap-4 text-xs text-blue-900">
+              <span className="truncate font-medium">
+                Extracting page images from {pdfSplitProgress.fileName}…
+              </span>
+              <span className="font-mono tabular-nums shrink-0">
+                {pdfSplitProgress.currentPage} / {pdfSplitProgress.totalPages}
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70">
+              <div
+                className="h-full bg-blue-700 transition-all duration-150"
+                style={{
+                  width: `${Math.round(
+                    (pdfSplitProgress.currentPage /
+                      Math.max(1, pdfSplitProgress.totalPages)) *
+                      100,
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {pdfSplitError && (
+          <div className="mx-5 mt-4 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
+            <span>{pdfSplitError}</span>
+            <button
+              type="button"
+              onClick={onDismissPdfError}
+              className="font-medium underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {!selectedPage ? (
           <div className="mx-auto max-w-3xl px-6 py-16">
             <div
@@ -371,8 +416,8 @@ export function RegisterWorkspace({
                       Upload Register Scans or Photos
                     </h2>
                     <p className="mt-1 text-xs text-slate-600">
-                      Supports JPG, PNG, WebP, and PDF scans. Review extracted rows side-by-side
-                      against the original handwriting.
+                      Supports JPG, PNG, WebP, and multi-page PDFs (automatically split into
+                      individual page images and sent one by one).
                     </p>
                   </div>
                   <div className="mt-4 flex flex-wrap items-center gap-2">
